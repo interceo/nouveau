@@ -42,4 +42,7 @@ int gf117_volt_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct
 int gk104_volt_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_volt **);
 int gk20a_volt_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_volt **);
 int gm20b_volt_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_volt **);
+int gp100_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+		   struct nvkm_volt **pvolt);
+bool gp100_volt_sor_ready(struct nvkm_volt *volt);
 #endif

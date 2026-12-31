@@ -266,6 +266,16 @@ nvkm_volt_oneinit(struct nvkm_subdev *subdev)
 	return 0;
 }
 
+static int
+nvkm_volt_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+{
+	struct nvkm_volt *volt = nvkm_volt(subdev);
+
+	if (volt->func->fini)
+		volt->func->fini(volt);
+	return 0;
+}
+
 static void *
 nvkm_volt_dtor(struct nvkm_subdev *subdev)
 {
@@ -276,6 +286,7 @@ static const struct nvkm_subdev_func
 nvkm_volt = {
 	.dtor = nvkm_volt_dtor,
 	.init = nvkm_volt_init,
+	.fini = nvkm_volt_fini,
 	.oneinit = nvkm_volt_oneinit,
 };
 
