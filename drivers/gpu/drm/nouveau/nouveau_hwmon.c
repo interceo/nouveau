@@ -25,9 +25,11 @@
 #ifdef CONFIG_ACPI
 #include <linux/acpi.h>
 #endif
+#include <linux/delay.h>
 #include <linux/power_supply.h>
 #include <linux/hwmon.h>
 #include <linux/hwmon-sysfs.h>
+#include <linux/pm_runtime.h>
 
 #include "nouveau_drv.h"
 #include "nouveau_hwmon.h"
@@ -657,6 +659,36 @@ static const struct hwmon_chip_info nouveau_chip_info = {
 	.ops = &nouveau_hwmon_ops,
 	.info = nouveau_info,
 };
+static ssize_t
+gpu_busy_percent_show(struct device *d, struct device_attribute *a, char *buf)
+{
+	struct drm_device *dev = dev_get_drvdata(d);
+	struct nouveau_drm *drm = nouveau_drm(dev);
+	struct nvkm_device *device = nvxx_device(drm);
+	int i, busy = 0, rpm;
+
+	if (!device || device->card_type != GP100)
+		return -ENODEV;
+
+	if (dev->switch_power_state != DRM_SWITCH_POWER_ON)
+		return sysfs_emit(buf, "0\n");
+
+	rpm = pm_runtime_get_if_in_use(d);
+	if (rpm == 0)
+		return sysfs_emit(buf, "0\n");
+
+	for (i = 0; i < 50; i++) {
+		if (nvkm_rd32(device, 0x400700) != 0)
+			busy++;
+		udelay(100);
+	}
+
+	if (rpm > 0)
+		pm_runtime_put_autosuspend(d);
+
+	return sysfs_emit(buf, "%d\n", busy * 2);
+}
+static DEVICE_ATTR_RO(gpu_busy_percent);
 #endif
 
 int
@@ -664,6 +696,7 @@ nouveau_hwmon_init(struct drm_device *dev)
 {
 #if defined(CONFIG_HWMON) || (defined(MODULE) && defined(CONFIG_HWMON_MODULE))
 	struct nouveau_drm *drm = nouveau_drm(dev);
+	struct nvkm_device *device = nvxx_device(drm);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
 	struct nvkm_therm *therm = nvxx_therm(drm);
 	struct nvkm_volt *volt = nvxx_volt(drm);
@@ -700,6 +733,9 @@ nouveau_hwmon_init(struct drm_device *dev)
 		return ret;
 	}
 
+	if (device && device->card_type == GP100)
+		(void)device_create_file(dev->dev, &dev_attr_gpu_busy_percent);
+
 	hwmon->hwmon = hwmon_dev;
 	return 0;
 #else
@@ -712,14 +748,19 @@ nouveau_hwmon_fini(struct drm_device *dev)
 {
 #if defined(CONFIG_HWMON) || (defined(MODULE) && defined(CONFIG_HWMON_MODULE))
 	struct nouveau_hwmon *hwmon = nouveau_hwmon(dev);
+	struct nouveau_drm *drm = nouveau_drm(dev);
+	struct nvkm_device *device = nvxx_device(drm);
 
 	if (!hwmon)
 		return;
 
+	if (device && device->card_type == GP100)
+		device_remove_file(dev->dev, &dev_attr_gpu_busy_percent);
+
 	if (hwmon->hwmon)
 		hwmon_device_unregister(hwmon->hwmon);
 
-	nouveau_drm(dev)->hwmon = NULL;
+	drm->hwmon = NULL;
 	kfree(hwmon);
 #endif
 }
