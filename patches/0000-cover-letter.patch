@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: interceo <44366841+interceo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 05:30:00 +0300
+Subject: [RFC PATCH 0/5] drm/nouveau: zero-PMU Pascal (GP107) reclocking and telemetry
+
+Hi all,
+
+Discrete Pascal GPUs (GP100..GP108) currently lack PCIe link speed,
+voltage telemetry, utilization reporting, and clock management in Nouveau
+because signed NVIDIA PMU RTOS firmware is not redistributable. Cards
+such as GTX 1050 (GP107) remain pinned to boot P8 (~654 MHz SM, 405 MHz
+GDDR5 MCLK, PCIe Gen1 2.5 GT/s) with /sys/kernel/debug/dri/N/pstate
+returning -ENODEV.
+
+This RFC series demonstrates clean zero-PMU Pascal support split into
+five modular, progressively opt-in patches following native nvkm subdev
+layering:
+
+  1. drm/nouveau/pci/gp100: enable PCIe Gen3 link speed switching on Pascal
+  2. drm/nouveau/volt/gp100: add Pascal VBIOS PWM voltage telemetry and opt-in SOR PWM control
+  3. drm/nouveau/clk/gp107: add zero-PMU NAFLL core clock control and thermal watchdog
+  4. drm/nouveau/clk/gp107: add opt-in P0/OC states and GDDR5 MCLK reclocking
+  5. drm/nouveau/hwmon: expose gpu_busy_percent sysfs attribute on Pascal
+
+Live-silicon results (GTX 1050 GP107-A1, Mesa 22.3.6 nvc0 / NV137,
+glmark2-drm --off-screen -s 1280x720, verified with nvtop 4.1.0 & sensors):
+
+  State                SM MHz  MCLK MHz  PCIe      NVVDD    shading  jellyfish  refract  terrain  Score
+  -----------------------------------------------------------------------------------------------------
+  08 (P8 baseline)        654       403  2.5 GT/s   775 mV      466        282       43       41    207
+  05 (default safe)      1238       403  8.0 GT/s   775 mV      445        288       44       41    203
+  04 (NvMclk=1)          1238       807  8.0 GT/s   775 mV      910        585       88       82    415
+  00 (NvVoltSor+Mclk)    1784      3496  8.0 GT/s  1050 mV     4474       2714      429      285   1974
+  0f (+NvBoost=2)        1810      3496  8.0 GT/s  1075 mV     4420       2770      425      296   1976
+
+Questions for RFC feedback:
+  1. Are patches 1-3 and 5 (PCIe Gen3, read-only VBIOS BIT P[27] hwmon
+     voltage, voltage-neutral NAFLL HW VF LUT + thermal watchdog, and
+     wake-free gpu_busy_percent) suitable for mainline Nouveau and
+     extension to GP102/104/106?
+  2. For patch 4 (MCLK), what is the preferred direction for parsing
+     Pascal VBIOS v5.0 RAMMAP/timing tables and vblank sync for active
+     KMS scanout?
+  3. Should the SOR PWM voltage bypass remain strictly out-of-tree, or is
+     an explicitly opt-in/tainted path in gp100_volt acceptable?
+
+interceo (5):
+  drm/nouveau/pci/gp100: enable PCIe Gen3 link speed switching on Pascal
+  drm/nouveau/volt/gp100: add Pascal VBIOS PWM voltage telemetry and opt-in SOR PWM control
+  drm/nouveau/clk/gp107: add zero-PMU NAFLL core clock control and thermal watchdog
+  drm/nouveau/clk/gp107: add opt-in P0/OC states and GDDR5 MCLK reclocking
+  drm/nouveau/hwmon: expose gpu_busy_percent sysfs attribute on Pascal
+
+-- 
+2.47.0

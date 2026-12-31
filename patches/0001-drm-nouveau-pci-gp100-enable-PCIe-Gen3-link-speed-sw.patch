@@ -1,0 +1,168 @@
+From de0e3c38535b2f9a1bea846cb67364684147535b Mon Sep 17 00:00:00 2001
+From: interceo <44366841+interceo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 04:12:04 +0300
+Subject: [RFC PATCH 1/5] drm/nouveau/pci/gp100: enable PCIe Gen3 link speed
+ switching on Pascal
+
+GP100+ replaced gk104_pci_new with gp100_pci_new for the relocated MSI
+rearm register (0x088704), leaving the PCIe link speed callbacks unset.
+As a result, Pascal GPUs remain stuck at PCIe Gen1 (2.5 GT/s) after
+boot when PMU-based reclocking is unavailable.
+
+Wire up the XP_PL_LINK_CONFIG_0 (0x08c040) and 0x08c1c0 PCIe link speed
+callbacks for NV_PASCAL devices so nvkm_pcie_set_link() can retrain the
+link up to Gen3 (8.0 GT/s) without PMU involvement, while keeping
+Volta/Turing/Ampere+ behavior unchanged.
+
+Signed-off-by: interceo <44366841+interceo@users.noreply.github.com>
+---
+ .../gpu/drm/nouveau/nvkm/subdev/pci/gp100.c   | 121 ++++++++++++++++++
+ 1 file changed, 121 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/pci/gp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/pci/gp100.c
+index 4204316..5652338 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pci/gp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pci/gp100.c
+@@ -23,12 +23,131 @@
+  */
+ #include "priv.h"
+ 
++#include <linux/delay.h>
++
+ static void
+ gp100_pci_msi_rearm(struct nvkm_pci *pci)
+ {
+ 	nvkm_pci_wr32(pci, 0x0704, 0x00000000);
+ }
+ 
++static int
++gp100_pcie_version_supported(struct nvkm_pci *pci)
++{
++	u32 cap = nvkm_rd32(pci->subdev.device, 0x08c1c0);
++
++	if ((cap & 0xffff0000) == 0xbadf0000)
++		return 1;
++	return (cap & 0x4) ? 2 : 1;
++}
++
++static int
++gp100_pcie_version(struct nvkm_pci *pci)
++{
++	return gp100_pcie_version_supported(pci);
++}
++
++static void
++gp100_pcie_set_version(struct nvkm_pci *pci, u8 ver)
++{
++	/* Pascal XP link speed control does not require PTOP version toggle. */
++}
++
++static enum nvkm_pcie_speed
++gp100_pcie_max_speed(struct nvkm_pci *pci)
++{
++	u32 max_speed = nvkm_rd32(pci->subdev.device, 0x08c1c0) & 0x300000;
++
++	switch (max_speed) {
++	case 0x000000:
++		return NVKM_PCIE_SPEED_8_0;
++	case 0x100000:
++		return NVKM_PCIE_SPEED_5_0;
++	case 0x200000:
++	default:
++		return NVKM_PCIE_SPEED_2_5;
++	}
++}
++
++static void
++gp100_pcie_set_cap_speed(struct nvkm_pci *pci, enum nvkm_pcie_speed speed)
++{
++	struct nvkm_device *device = pci->subdev.device;
++	u32 cap_val;
++
++	switch (speed) {
++	case NVKM_PCIE_SPEED_8_0:
++		cap_val = 0x30000;
++		break;
++	case NVKM_PCIE_SPEED_5_0:
++		cap_val = 0x20000;
++		break;
++	case NVKM_PCIE_SPEED_2_5:
++	default:
++		cap_val = 0x10000;
++		break;
++	}
++
++	nvkm_mask(device, 0x08c1c0, 0x30000, cap_val);
++}
++
++static int
++gp100_pcie_init(struct nvkm_pci *pci)
++{
++	enum nvkm_pcie_speed max_speed = gp100_pcie_max_speed(pci);
++
++	if (gp100_pcie_version(pci) < 2)
++		return 0;
++
++	gp100_pcie_set_cap_speed(pci, max_speed);
++	return 0;
++}
++
++static int
++gp100_pcie_set_link(struct nvkm_pci *pci, enum nvkm_pcie_speed speed, u8 width)
++{
++	struct nvkm_device *device = pci->subdev.device;
++	u32 mask_value;
++	int i;
++
++	switch (speed) {
++	case NVKM_PCIE_SPEED_8_0:
++		mask_value = 0x00000;
++		break;
++	case NVKM_PCIE_SPEED_5_0:
++		mask_value = 0x40000;
++		break;
++	case NVKM_PCIE_SPEED_2_5:
++	default:
++		mask_value = 0x80000;
++		break;
++	}
++
++	nvkm_mask(device, 0x08c040, 0xc0000, mask_value);
++	nvkm_mask(device, 0x08c040, 0x1, 0x1);
++
++	for (i = 0; i < 50; i++) {
++		if (g84_pcie_cur_speed(pci) == speed)
++			return 0;
++		usleep_range(1000, 2000);
++	}
++
++	return 0;
++}
++
++static const struct nvkm_pci_func
++gp100_pascal_pci_func = {
++	.cfg = { .addr = 0x088000, .size = 0x1000 },
++	.msi_rearm = gp100_pci_msi_rearm,
++	.pcie.init = gp100_pcie_init,
++	.pcie.set_link = gp100_pcie_set_link,
++	.pcie.max_speed = gp100_pcie_max_speed,
++	.pcie.cur_speed = g84_pcie_cur_speed,
++	.pcie.set_version = gp100_pcie_set_version,
++	.pcie.version = gp100_pcie_version,
++	.pcie.version_supported = gp100_pcie_version_supported,
++};
++
+ static const struct nvkm_pci_func
+ gp100_pci_func = {
+ 	.cfg = { .addr = 0x088000, .size = 0x1000 },
+@@ -39,5 +158,7 @@ int
+ gp100_pci_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	      struct nvkm_pci **ppci)
+ {
++	if (device->card_type == GP100)
++		return nvkm_pci_new_(&gp100_pascal_pci_func, device, type, inst, ppci);
+ 	return nvkm_pci_new_(&gp100_pci_func, device, type, inst, ppci);
+ }
+-- 
+2.98.0
+

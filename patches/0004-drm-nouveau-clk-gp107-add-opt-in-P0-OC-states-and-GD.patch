@@ -1,0 +1,2426 @@
+From 786528676037171beb63ae18b175ccfa20eb4e65 Mon Sep 17 00:00:00 2001
+From: interceo <44366841+interceo@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 04:53:45 +0300
+Subject: [RFC PATCH 4/5] drm/nouveau/clk/gp107: add opt-in P0/OC states and
+ GDDR5 MCLK reclocking
+
+Wire gp107_clk to the gp100_volt subdev so P0 (0x00, ~1784 MHz SM) and
+optional overdrive (0x0f, ~1923 MHz SM when NvBoost=2) become available
+automatically when NvVoltSor=1 is enabled, relying on standard
+nvkm_cstate_prog() voltage-before-clock / clock-before-voltage ordering.
+
+Add opt-in GDDR5 MCLK switching behind nouveau.config=NvMclk=1 on
+verified GP107 2048 MiB GDDR5 strap 6 boards:
+- 810 MHz MCLK (pstate 0x04) at stock P8 NVVDD.
+- 3504 MHz / 7008 MT/s GDDR5 on P0/OC using the 1,504-entry hardware
+  training PATRAM, saved/restored board memory power & VREF GPIOs
+  (0x00d628/0x00d630/0x00d638), REFMPLL + DRAMPLL switching, VREF_RX,
+  and two-pass WCK2CK + RD/WR/VREF link training inside an IRQ-disabled
+  self-refresh critical section.
+- Guaranteed restore to 405 MHz MCLK in fini() before gp100_volt fini()
+  releases SOR PWM.
+
+Signed-off-by: interceo <44366841+interceo@users.noreply.github.com>
+---
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gp107.c   |  722 +++++++-
+ .../nvkm/subdev/clk/gp107_mclk_patram.h       | 1523 +++++++++++++++++
+ 2 files changed, 2228 insertions(+), 17 deletions(-)
+ create mode 100644 drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107_mclk_patram.h
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107.c
+index aadcdaa..167ef02 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107.c
+@@ -1,21 +1,24 @@
+ // SPDX-License-Identifier: MIT
+ /*
+- * Pascal (GP107) zero-PMU NAFLL core/fabric clock control, telemetry, and
+- * dynamic thermal safety watchdog.
++ * Pascal (GP107) zero-PMU NAFLL core/fabric clock control, dynamic thermal
++ * watchdog, and opt-in P0/OC + GDDR5 MCLK reclocking (405/810/3504 MHz).
+  *
+- * Uses CPU-writable PTRIM NAFLL registers (GPC 0x132a58, XBAR 0x136458,
+- * SYS 0x136e58) and hardware frequency counters (GPC FR counter 0x132a74/78,
+- * DRAMCLK counter 0x132128/2c) without requiring signed PMU RTOS firmware.
++ * Voltage control is delegated to the gp100 nvkm_volt subdev via standard
++ * nvkm_cstate_prog() sequencing (raise NVVDD before clocks, drop clocks and
++ * MCLK before lowering NVVDD).
+  *
+- * In default mode (no voltage modification), pstate 0x05 programs the NAFLLs
+- * to HW VF LUT USE_MIN (0x10200905), allowing the on-die ADC/LUT to boost
+- * core and fabric clocks safely within stock P8 NVVDD while retraining PCIe
+- * to Gen3 (8.0 GT/s). A periodic thermal watchdog automatically steps back
+- * to P8 if die temperature reaches 83 C.
++ * Opt-in modes (via nouveau.config=...):
++ *   - NvVoltSor=1: handled by gp100_volt; unlocks pstate 0x00 (Full P0,
++ *     ~1784 MHz SM @ 1050 mV) and 0x0f (Overdrive ~1923 MHz SM when NvBoost=2).
++ *   - NvMclk=1: enables GDDR5 MCLK switching (810 MHz pstate 0x04 at stock
++ *     NVVDD; 3504 MHz / 7008 MT/s on pstate 0x00/0x0f when paired with
++ *     NvVoltSor=1) on verified GP107 2048 MiB GDDR5 strap 6 boards.
+  */
+ #include "priv.h"
++#include "gp107_mclk_patram.h"
+ 
+ #include <linux/delay.h>
++#include <linux/irqflags.h>
+ #include <linux/math64.h>
+ #include <linux/workqueue.h>
+ 
+@@ -24,6 +27,12 @@
+ #include <subdev/timer.h>
+ #include <subdev/volt.h>
+ 
++#define GP107_PMC_BOOT_0			0x000000
++#define GP107_PMGR_GPIO_OUTPUT_CNTL_TRIGGER	0x00d604
++#define GP107_PMGR_GPIO_MEM_6			0x00d628
++#define GP107_PMGR_GPIO_MEM_FBVDDQ		0x00d630
++#define GP107_PMGR_GPIO_MEM_VREF		0x00d638
++
+ #define GP107_PTRIM_DRAM_CNTR_CFG		0x132128
+ #define GP107_PTRIM_DRAM_CNTR_CNT		0x13212c
+ 
+@@ -41,8 +50,16 @@
+ #define GP107_THERM_EMERGENCY_TEMP_C		83
+ #define GP107_THERM_POLL_MS			2000
+ 
++#define GP107_MCLK_P8_MHZ			405u
++#define GP107_MCLK_P5_MHZ			810u
++#define GP107_MCLK_P0_MHZ			3504u
++#define GP107_STRAP_GDDR5_GROUP6		6u
++
+ #define GP107_PSTATE_P8				0x08
+ #define GP107_PSTATE_SAFE_NAFLL			0x05
++#define GP107_PSTATE_MCLK_810			0x04
++#define GP107_PSTATE_P0				0x00
++#define GP107_PSTATE_OC				0x0f
+ 
+ #define gp107_clk(p) container_of((p), struct gp107_clk, base)
+ 
+@@ -50,12 +67,20 @@ struct gp107_clk {
+ 	struct nvkm_clk base;
+ 	struct delayed_work therm_work;
+ 
++	bool allow_mclk;
+ 	bool saved_defaults;
+ 	bool boosted;
++	bool patram_loaded;
+ 
++	u32 cur_mclk_mhz;
++
++	/* Saved native register state for clean restore */
+ 	u32 orig_gpc_req;
+ 	u32 orig_xbar_req;
+ 	u32 orig_sys_req;
++	u32 orig_gpio6;
++	u32 orig_gpio8;
++	u32 orig_gpio10;
+ 
+ 	/* Staged target from calc() -> prog() */
+ 	u32 target_gpc2_khz;
+@@ -63,6 +88,69 @@ struct gp107_clk {
+ 	u8  target_pstate;
+ };
+ 
++static inline void
++gp107_flush(struct nvkm_device *device)
++{
++	(void)nvkm_rd32(device, GP107_PMC_BOOT_0);
++}
++
++static inline void
++gp107_wr_Q(struct nvkm_device *device, u32 val)
++{
++	nvkm_wr32(device, 0x900910, val);
++	nvkm_wr32(device, 0x900914, val);
++	nvkm_wr32(device, 0x904910, val);
++	nvkm_wr32(device, 0x904914, val);
++}
++
++static int
++gp107_poll_eq_us(struct nvkm_device *device, u32 reg, u32 mask, u32 exp,
++		 u32 timeout_us)
++{
++	u64 end = nvkm_timer_read(device->timer) + (u64)timeout_us * 1000ULL;
++
++	while (nvkm_timer_read(device->timer) < end) {
++		u32 v = nvkm_rd32(device, reg);
++
++		if ((v & 0xffff0000u) == 0xbadf0000u)
++			return -EIO;
++		if ((v & mask) == exp)
++			return 0;
++		cpu_relax();
++	}
++
++	return -ETIMEDOUT;
++}
++
++static u64
++gp107_vidmem_mb(struct nvkm_device *device)
++{
++	u32 data = nvkm_rd32(device, 0x100ce0);
++	u64 size_mb = (u64)((data & 0x000003f0u) >> 4) << (data & 0x0000000fu);
++
++	if (data & 0x40000000u)
++		return size_mb / 16 * 15;
++	return size_mb;
++}
++
++static int
++gp107_clk_check_mclk_board(struct gp107_clk *clk)
++{
++	struct nvkm_subdev *subdev = &clk->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	u32 strap = nvkm_rd32(device, 0x10ebb0) & 0x1fu;
++	u64 vram_mb = gp107_vidmem_mb(device);
++
++	if (strap != GP107_STRAP_GDDR5_GROUP6 || vram_mb != 2048ULL) {
++		nvkm_warn(subdev,
++			  "NvMclk: requires GP107 2048 MiB strap 6 (found %llu MiB strap %u)\n",
++			  vram_mb, strap);
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
+ static u64
+ gp107_clk_read_gpc_fr_cnt(struct nvkm_device *device)
+ {
+@@ -128,9 +216,549 @@ gp107_clk_save_defaults(struct gp107_clk *clk)
+ 	clk->orig_gpc_req  = nvkm_rd32(device, GP107_PTRIM_GPC_NAFLL_SW_FREQ_REQ);
+ 	clk->orig_xbar_req = nvkm_rd32(device, GP107_PTRIM_XBAR_NAFLL_SW_FREQ_REQ);
+ 	clk->orig_sys_req  = nvkm_rd32(device, GP107_PTRIM_SYS_NAFLL_SW_FREQ_REQ);
++	clk->orig_gpio6    = nvkm_rd32(device, GP107_PMGR_GPIO_MEM_6) & ~BIT(14);
++	clk->orig_gpio8    = nvkm_rd32(device, GP107_PMGR_GPIO_MEM_FBVDDQ) & ~BIT(14);
++	clk->orig_gpio10   = nvkm_rd32(device, GP107_PMGR_GPIO_MEM_VREF) & ~BIT(14);
++	clk->cur_mclk_mhz  = GP107_MCLK_P8_MHZ;
+ 	clk->saved_defaults = true;
+ }
+ 
++static void
++gp107_mclk_load_patram_once(struct gp107_clk *clk)
++{
++	struct nvkm_device *device = clk->base.subdev.device;
++	size_t i;
++
++	if (clk->patram_loaded)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(gp107_mclk_patram); i++)
++		nvkm_wr32(device, gp107_mclk_patram[i].reg,
++			  gp107_mclk_patram[i].val);
++	gp107_flush(device);
++	clk->patram_loaded = true;
++}
++
++/* Clean restore from 810 MHz (P5) or 3504 MHz (P0) back to native 405 MHz (P8) */
++static int
++gp107_mclk_restore_405(struct gp107_clk *clk)
++{
++	struct nvkm_subdev *subdev = &clk->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	bool from_high = (clk->cur_mclk_mhz == GP107_MCLK_P0_MHZ);
++	unsigned long flags;
++	int rc1, rc2, rc3;
++
++	if (clk->cur_mclk_mhz == GP107_MCLK_P8_MHZ)
++		return 0;
++
++	local_irq_save(flags);
++
++	nvkm_wr32(device, 0x137300, 0x20000103u);
++
++	/* Enter self-refresh */
++	nvkm_wr32(device, 0x9a0200, from_high ? 0x1a8f1000u : 0x028f9000u);
++	gp107_wr_Q(device, from_high ? 0x240c0000u : 0x080c0000u);
++	nvkm_wr32(device, 0x9a0210, 0x00000000u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0310, 0x00000001u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0200, from_high ? 0x9a8f1000u : 0x828f9000u);
++	nvkm_wr32(device, 0x9a0314, 0x00000001u);
++	nvkm_wr32(device, 0x9a0200, from_high ? 0x1a8f1000u : 0x028f9000u);
++	nvkm_wr32(device, 0x9a0090, 0x00000061u);
++	nvkm_wr32(device, 0x9a0090, 0xc000007fu);
++	gp107_flush(device);
++	udelay(1);
++
++	if (from_high) {
++		nvkm_wr32(device, 0x9a0698, 0x00000000u);
++		nvkm_wr32(device, 0x9a069c, 0x00000000u);
++		nvkm_wr32(device, 0x9a0824, 0xf78f8f85u);
++		nvkm_wr32(device, 0x9a1f38, 0x00010000u);
++		nvkm_wr32(device, 0x9a1f34, 0x00010000u);
++		nvkm_wr32(device, 0x9a0d34, 0x00000000u);
++		nvkm_wr32(device, 0x9a0824, 0xf78f8fe7u);
++		nvkm_wr32(device, 0x9a0d40, 0x0001e000u);
++		nvkm_wr32(device, 0x9a0824, 0x40878fe7u);
++		nvkm_wr32(device, 0x9a0808, 0x4aa00070u);
++		nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++		nvkm_wr32(device, 0x9a0800, 0x00000004u);
++		nvkm_wr32(device, 0x9a0830, 0x01672090u);
++		nvkm_wr32(device, 0x9a0830, 0x00672090u);
++
++		nvkm_wr32(device, 0x1373f4, 0x00001112u);
++		nvkm_wr32(device, 0x1373f4, 0x00001110u);
++		nvkm_wr32(device, 0x1373f4, 0x00001100u);
++		nvkm_wr32(device, 0x132000, 0x98030000u);
++		nvkm_wr32(device, 0x132000, 0x98030002u);
++	} else {
++		nvkm_wr32(device, 0x1373f4, 0x00011111u);
++		nvkm_wr32(device, 0x1373f4, 0x00011110u);
++		nvkm_wr32(device, 0x1373f4, 0x00011100u);
++	}
++
++	/* Switch REFMPLL back to 405 MHz (P8) */
++	nvkm_wr32(device, 0x132020, 0x20030000u);
++	nvkm_wr32(device, 0x137320, 0x00000000u);
++	nvkm_wr32(device, 0x132030, 0x10000006u);
++	nvkm_wr32(device, 0x132034, 0x06671000u);
++	nvkm_wr32(device, 0x132024, 0x00043b01u);
++	nvkm_wr32(device, 0x13202c, 0x00000100u);
++	nvkm_wr32(device, 0x132028, 0x10080010u);
++	nvkm_wr32(device, 0x132020, 0x20030001u);
++	gp107_flush(device);
++	rc1 = gp107_poll_eq_us(device, 0x137390, 0x00020000u, 0x00020000u, 1000);
++
++	nvkm_wr32(device, 0x13202c, 0x00000300u);
++	nvkm_wr32(device, 0x132028, 0x10040010u);
++	nvkm_wr32(device, 0x1373f4, 0x00011100u);
++	nvkm_wr32(device, 0x1373f4, 0x00011110u);
++	nvkm_wr32(device, 0x1373f0, 0x00000001u);
++	nvkm_wr32(device, 0x1373ec, 0x00010000u);
++	nvkm_wr32(device, 0x1373f4, 0x00011111u);
++	nvkm_wr32(device, 0x1373f4, 0x00001111u);
++
++	/* Restore P8 PHY, VREF_RX, delays, and T46 timings */
++	nvkm_wr32(device, 0x9a0830, 0x00272091u);
++	nvkm_wr32(device, 0x9a065c, 0x00000000u);
++	nvkm_wr32(device, 0x9a070c, 0x00001414u);
++	nvkm_wr32(device, 0x9a0698, 0x06060606u);
++	nvkm_wr32(device, 0x9a069c, 0x06060606u);
++	nvkm_wr32(device, 0x9a06a0, 0x1c1c1c1cu);
++	nvkm_wr32(device, 0x9a06a4, 0x1c1c1c1cu);
++	nvkm_wr32(device, 0x9a06a8, 0x0f0f0f0fu);
++	nvkm_wr32(device, 0x9a06ac, 0x0f0f0f0fu);
++	nvkm_wr32(device, 0x9a060c, 0xfd002050u);
++	nvkm_wr32(device, 0x9a0ed4, 0x40000000u);
++	nvkm_wr32(device, 0x9a0ed4, 0x00000000u);
++	nvkm_wr32(device, 0x9a0824, 0x40848fe7u);
++	gp107_flush(device);
++	udelay(12);
++
++	nvkm_wr32(device, 0x900050, 0xff100447u);
++	nvkm_wr32(device, 0x904050, 0xff100445u);
++	nvkm_wr32(device, 0x9a0400, 0x00001707u);
++	nvkm_wr32(device, 0x9a0410, 0x30018707u);
++	nvkm_wr32(device, 0x9a0420, 0x00000142u);
++	nvkm_wr32(device, 0x9a0440, 0x22444f40u);
++	nvkm_wr32(device, 0x9a0444, 0x0466001fu);
++	nvkm_wr32(device, 0x9a0468, 0x39c01005u);
++	nvkm_wr32(device, 0x9a082c, 0x00150000u);
++	nvkm_wr32(device, 0x9a0830, 0x00271091u);
++	nvkm_wr32(device, 0x9a0248, 0x041455a6u);
++	nvkm_wr32(device, 0x9a0290, 0x0410190cu);
++	nvkm_wr32(device, 0x9a0294, 0x24310289u);
++	nvkm_wr32(device, 0x9a0298, 0x88050411u);
++	nvkm_wr32(device, 0x9a029c, 0x2200134cu);
++	nvkm_wr32(device, 0x9a02a0, 0xd3610032u);
++	nvkm_wr32(device, 0x9a02a4, 0xa6b27092u);
++	nvkm_wr32(device, 0x9a02a8, 0x0100860bu);
++	nvkm_wr32(device, 0x9a02cc, 0x0c023900u);
++	nvkm_wr32(device, 0x9a0604, 0x00000201u);
++	nvkm_wr32(device, 0x9a0614, 0x30033e77u);
++	nvkm_wr32(device, 0x9a0610, 0x30033e77u);
++	nvkm_wr32(device, 0x9a0808, 0x48000070u);
++	nvkm_wr32(device, 0x100710, 0x802e5e56u);
++	nvkm_wr32(device, 0x100714, 0x00001517u);
++	nvkm_wr32(device, 0x100778, 0x82000333u);
++	nvkm_wr32(device, 0x137270, 0x87100004u);
++	nvkm_wr32(device, 0x137474, 0x10100008u);
++	nvkm_wr32(device, 0x137478, 0x00080804u);
++	nvkm_wr32(device, 0x9a0250, 0x000000a3u);
++	nvkm_wr32(device, 0x9a024c, 0x09050c85u);
++	nvkm_wr32(device, 0x9a1f30, 0x002c1603u);
++	nvkm_wr32(device, 0x9a08e0, 0x00000000u);
++	nvkm_wr32(device, 0x9a0090, 0x4000007eu);
++	gp107_flush(device);
++	udelay(2);
++
++	/* Exit self-refresh & apply P8 MRs + restore saved memory GPIOs */
++	nvkm_wr32(device, 0x9a0314, 0x00000001u);
++	nvkm_wr32(device, 0x9a0310, 0x00000001u);
++	nvkm_wr32(device, 0x9a0210, 0x80000000u);
++	nvkm_wr32(device, 0x9a0338, 0x00300023u);
++	nvkm_wr32(device, 0x9a033c, 0x004007afu);
++	nvkm_wr32(device, 0x9a0300, 0x00000125u);
++	nvkm_wr32(device, 0x9a0354, 0x00800000u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0330, 0x00100030u);
++	nvkm_wr32(device, 0x9a0344, 0x00600008u);
++	nvkm_wr32(device, 0x9a0348, 0x00700088u);
++	if (from_high) {
++		nvkm_wr32(device, GP107_PMGR_GPIO_MEM_6, clk->orig_gpio6);
++		nvkm_wr32(device, GP107_PMGR_GPIO_MEM_FBVDDQ, clk->orig_gpio8);
++		nvkm_wr32(device, GP107_PMGR_GPIO_MEM_VREF, clk->orig_gpio10);
++		nvkm_wr32(device, GP107_PMGR_GPIO_OUTPUT_CNTL_TRIGGER, 1u);
++		gp107_flush(device);
++		udelay(20);
++	}
++	nvkm_wr32(device, 0x9a0200, 0x828f9000u);
++	nvkm_wr32(device, 0x9a0318, 0x00000001u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++	gp107_flush(device);
++	udelay(1);
++
++	/* P8 WCK2CK training */
++	nvkm_wr32(device, 0x9a0978, 0x887a3e0fu);
++	nvkm_wr32(device, 0x9a0830, 0x00271091u);
++	gp107_wr_Q(device, 0x880a0000u);
++	gp107_flush(device);
++	rc2 = gp107_poll_eq_us(device, 0x900974, 0x0000000fu, 0u, 5000);
++	rc3 = gp107_poll_eq_us(device, 0x904974, 0x0000000fu, 0u, 5000);
++	nvkm_wr32(device, 0x9a0830, 0x01271091u);
++	nvkm_wr32(device, 0x9a0830, 0x00271091u);
++	gp107_wr_Q(device, 0x08020000u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9800u);
++	gp107_flush(device);
++
++	local_irq_restore(flags);
++
++	clk->cur_mclk_mhz = GP107_MCLK_P8_MHZ;
++	nvkm_info(subdev, "MCLK restored to 405 MHz (P8, polls=%d,%d,%d)\n",
++		  rc1, rc2, rc3);
++	return (rc1 || rc2 || rc3) ? -EIO : 0;
++}
++
++/* Switch 405 MHz (P8) -> 810 MHz (P5, REFMPLL P=2, GP107 T45) */
++static int
++gp107_mclk_set_810(struct gp107_clk *clk)
++{
++	struct nvkm_subdev *subdev = &clk->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	unsigned long flags;
++	int rc, rc1, rc2, rc3;
++
++	if (clk->cur_mclk_mhz == GP107_MCLK_P5_MHZ)
++		return 0;
++	if (clk->cur_mclk_mhz != GP107_MCLK_P8_MHZ) {
++		rc = gp107_mclk_restore_405(clk);
++		if (rc)
++			return rc;
++	}
++
++	local_irq_save(flags);
++
++	nvkm_wr32(device, 0x137300, 0x20000103u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++	gp107_wr_Q(device, 0x080c0000u);
++	nvkm_wr32(device, 0x9a0210, 0x00000000u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0310, 0x00000001u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0200, 0x828f9000u);
++	nvkm_wr32(device, 0x9a0314, 0x00000001u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++	nvkm_wr32(device, 0x9a0090, 0x00000061u);
++	nvkm_wr32(device, 0x9a0090, 0xc000007fu);
++	gp107_flush(device);
++	udelay(1);
++
++	nvkm_wr32(device, 0x1373f4, 0x00011111u);
++	nvkm_wr32(device, 0x1373f4, 0x00011110u);
++	nvkm_wr32(device, 0x1373f4, 0x00011100u);
++	nvkm_wr32(device, 0x132020, 0x20030000u);
++	nvkm_wr32(device, 0x137320, 0x00000000u);
++	nvkm_wr32(device, 0x132024, 0x00023b01u);
++	nvkm_wr32(device, 0x13202c, 0x00000100u);
++	nvkm_wr32(device, 0x132028, 0x10080010u);
++	nvkm_wr32(device, 0x132020, 0x20030001u);
++	gp107_flush(device);
++	rc1 = gp107_poll_eq_us(device, 0x137390, 0x00020000u, 0x00020000u, 1000);
++
++	nvkm_wr32(device, 0x13202c, 0x00000300u);
++	nvkm_wr32(device, 0x132028, 0x10040010u);
++	nvkm_wr32(device, 0x1373f4, 0x00011110u);
++	nvkm_wr32(device, 0x1373ec, 0x00010000u);
++	nvkm_wr32(device, 0x1373f4, 0x00011111u);
++	nvkm_wr32(device, 0x1373f4, 0x00001111u);
++
++	nvkm_wr32(device, 0x9a065c, 0x00000011u);
++	nvkm_wr32(device, 0x9a070c, 0x00001414u);
++	nvkm_wr32(device, 0x9006a0, 0x10101010u);
++	nvkm_wr32(device, 0x9006a4, 0x10101010u);
++	nvkm_wr32(device, 0x9046a0, 0x10101010u);
++	nvkm_wr32(device, 0x9046a4, 0x10101010u);
++	nvkm_wr32(device, 0x9a0ed4, 0x40000000u);
++	nvkm_wr32(device, 0x9a0ed4, 0x00000000u);
++	gp107_flush(device);
++	udelay(12);
++
++	nvkm_wr32(device, 0x9a0248, 0x070c4442u);
++	nvkm_wr32(device, 0x9a0290, 0x07183114u);
++	nvkm_wr32(device, 0x9a0294, 0x24620288u);
++	nvkm_wr32(device, 0x9a0298, 0x88070411u);
++	nvkm_wr32(device, 0x9a029c, 0x2200194au);
++	nvkm_wr32(device, 0x9a02a0, 0xd3620032u);
++	nvkm_wr32(device, 0x9a02a4, 0xa6b270a2u);
++	nvkm_wr32(device, 0x9a02cc, 0x0d023900u);
++	nvkm_wr32(device, 0x9a024c, 0x09050c85u);
++	nvkm_wr32(device, 0x9a0090, 0x4000007eu);
++	gp107_flush(device);
++	udelay(2);
++
++	nvkm_wr32(device, 0x9a0314, 0x00000001u);
++	nvkm_wr32(device, 0x9a0310, 0x00000001u);
++	nvkm_wr32(device, 0x9a0210, 0x80000000u);
++	nvkm_wr32(device, 0x9a0338, 0x00300123u);
++	nvkm_wr32(device, 0x9a0300, 0x0000031du);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0200, 0x828f9000u);
++	nvkm_wr32(device, 0x9a0318, 0x00000001u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++	gp107_flush(device);
++	udelay(1);
++
++	nvkm_wr32(device, 0x9a0978, 0x887a1e0bu);
++	nvkm_wr32(device, 0x9a0830, 0x00271091u);
++	gp107_wr_Q(device, 0x980a0000u);
++	gp107_flush(device);
++	rc2 = gp107_poll_eq_us(device, 0x900974, 0x0000000fu, 0u, 5000);
++	rc3 = gp107_poll_eq_us(device, 0x904974, 0x0000000fu, 0u, 5000);
++	nvkm_wr32(device, 0x9a0830, 0x01271091u);
++	nvkm_wr32(device, 0x9a0830, 0x00271091u);
++	gp107_wr_Q(device, 0x19080000u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9800u);
++	gp107_flush(device);
++
++	local_irq_restore(flags);
++
++	clk->cur_mclk_mhz = GP107_MCLK_P5_MHZ;
++	nvkm_info(subdev, "MCLK boosted to 810 MHz (P5, polls=%d,%d,%d)\n",
++		  rc1, rc2, rc3);
++	return (rc1 || rc2 || rc3) ? -EIO : 0;
++}
++
++/* Switch 405 MHz (P8) -> 3504 MHz (P0, 7008 MT/s GDDR5, GP107 strap 6) */
++static int
++gp107_mclk_set_3504(struct gp107_clk *clk)
++{
++	struct nvkm_subdev *subdev = &clk->base.subdev;
++	struct nvkm_device *device = subdev->device;
++	unsigned long flags;
++	int rc, rc1, rc2, rc3, rc4, rc5, rc6;
++
++	if (clk->cur_mclk_mhz == GP107_MCLK_P0_MHZ)
++		return 0;
++
++	if (clk->cur_mclk_mhz != GP107_MCLK_P8_MHZ) {
++		rc = gp107_mclk_restore_405(clk);
++		if (rc)
++			return rc;
++	}
++
++	gp107_mclk_load_patram_once(clk);
++
++	/* Host pre-writes & GP107 P0 memory power/VREF GPIOs (settle before SR) */
++	nvkm_wr32(device, 0x132000, 0x98010000u);
++	(void)nvkm_rd32(device, 0x132000);
++	(void)nvkm_rd32(device, 0x132000);
++	nvkm_wr32(device, 0x137300, 0x20000103u);
++
++	nvkm_wr32(device, 0x9a0330, 0x00100014u);
++	nvkm_wr32(device, GP107_PMGR_GPIO_MEM_6, 0x00003000u);
++	nvkm_wr32(device, GP107_PMGR_GPIO_MEM_FBVDDQ, 0x00003000u);
++	nvkm_wr32(device, GP107_PMGR_GPIO_MEM_VREF, 0x00002000u);
++	nvkm_wr32(device, GP107_PMGR_GPIO_OUTPUT_CNTL_TRIGGER, 1u);
++	gp107_flush(device);
++	usleep_range(3000, 4000);
++
++	local_irq_save(flags);
++
++	/* Enter self-refresh */
++	nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++	gp107_wr_Q(device, 0x000c0000u);
++	nvkm_wr32(device, 0x9a0210, 0x00000000u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0310, 0x00000001u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0348, 0x00700088u);
++	nvkm_wr32(device, 0x9a0200, 0x828f9000u);
++	nvkm_wr32(device, 0x9a0314, 0x00000001u);
++	nvkm_wr32(device, 0x9a0200, 0x028f9000u);
++	nvkm_wr32(device, 0x9a0090, 0x00000061u);
++	nvkm_wr32(device, 0x9a0090, 0xc000007fu);
++	gp107_flush(device);
++	udelay(1);
++
++	/* Pre-PLL PHY prep */
++	nvkm_wr32(device, 0x9a0698, 0x00000000u);
++	nvkm_wr32(device, 0x9a069c, 0x00000000u);
++	nvkm_wr32(device, 0x9a0824, 0xf78c8fe7u);
++	nvkm_wr32(device, 0x9a0d40, 0x0001e020u);
++	nvkm_wr32(device, 0x9a0200, 0x1a8f9000u);
++	nvkm_wr32(device, 0x9a0800, 0x00000000u);
++	nvkm_wr32(device, 0x1373f0, 0x00000003u);
++	nvkm_wr32(device, 0x9a0830, 0x00679090u);
++
++	/* Park mux & lock REFMPLL at 292.000 MHz */
++	nvkm_wr32(device, 0x1373f4, 0x00010011u);
++	nvkm_wr32(device, 0x1373f4, 0x00010010u);
++	nvkm_wr32(device, 0x1373f4, 0x00010000u);
++	nvkm_wr32(device, 0x132020, 0x20030000u);
++	nvkm_wr32(device, 0x137320, 0x00000000u);
++	nvkm_wr32(device, 0x132030, 0xf25f1009u);
++	nvkm_wr32(device, 0x132034, 0xeb74f25fu);
++	nvkm_wr32(device, 0x132024, 0x00053601u);
++	nvkm_wr32(device, 0x13202c, 0x00000100u);
++	nvkm_wr32(device, 0x132028, 0x10080010u);
++	nvkm_wr32(device, 0x132020, 0x20030001u);
++	gp107_flush(device);
++	rc1 = gp107_poll_eq_us(device, 0x137390, 0x00020000u, 0x00020000u, 1000);
++
++	/* Lock DRAMPLL x12 -> 3504.0 MHz */
++	nvkm_wr32(device, 0x13202c, 0x00000300u);
++	nvkm_wr32(device, 0x132028, 0x10040010u);
++	nvkm_wr32(device, 0x1373f4, 0x00000000u);
++	nvkm_wr32(device, 0x132000, 0x98010000u);
++	nvkm_wr32(device, 0x132004, 0x00010c01u);
++	nvkm_wr32(device, 0x132000, 0x98010001u);
++	gp107_flush(device);
++	rc2 = gp107_poll_eq_us(device, 0x137390, 0x00000002u, 0x00000002u, 1000);
++
++	/* Unpark mux onto DRAMPLL */
++	nvkm_wr32(device, 0x1373f4, 0x00001100u);
++	nvkm_wr32(device, 0x1373f4, 0x00001110u);
++	nvkm_wr32(device, 0x1373ec, 0x00030000u);
++	nvkm_wr32(device, 0x1373f0, 0x00000002u);
++	nvkm_wr32(device, 0x1373f4, 0x00001112u);
++	nvkm_wr32(device, 0x1373f4, 0x00000012u);
++
++	/* Post-PLL PHY, VREF_RX (0x4d4d -> 0x9a1700..5c), delays & GP107 P0 timings */
++	nvkm_wr32(device, 0x9a0808, 0x48080070u);
++	nvkm_wr32(device, 0x9a0200, 0x1a8f1000u);
++	nvkm_wr32(device, 0x9a0824, 0xf78c8fe5u);
++	nvkm_wr32(device, 0x9a0808, 0x4aa80070u);
++	nvkm_wr32(device, 0x9a0824, 0xf78c8f85u);
++	nvkm_wr32(device, 0x9a1f38, 0x00010000u);
++	nvkm_wr32(device, 0x9a1f34, 0x00010000u);
++	nvkm_wr32(device, 0x9a0d34, 0x00000000u);
++	gp107_flush(device);
++	udelay(1);
++
++	nvkm_wr32(device, 0x9a065c, 0x00000022u);
++	nvkm_wr32(device, 0x9a060c, 0xfd0020d0u);
++	nvkm_wr32(device, 0x9a070c, 0x00004d4du);
++	nvkm_wr32(device, 0x9a06a0, 0x03030303u);
++	nvkm_wr32(device, 0x9a06a4, 0x03030303u);
++	nvkm_wr32(device, 0x9a06a8, 0x03030303u);
++	nvkm_wr32(device, 0x9a06ac, 0x03030303u);
++	nvkm_wr32(device, 0x9a0ed4, 0x40000000u);
++	nvkm_wr32(device, 0x9a0ed4, 0x00000000u);
++	gp107_flush(device);
++	udelay(1);
++
++	nvkm_wr32(device, 0x900050, 0xff101047u);
++	nvkm_wr32(device, 0x904050, 0xff101045u);
++	nvkm_wr32(device, 0x9a0400, 0x0000171fu);
++	nvkm_wr32(device, 0x9a0410, 0x30018507u);
++	nvkm_wr32(device, 0x9a0420, 0x00000143u);
++	nvkm_wr32(device, 0x9a0440, 0x22e4ff40u);
++	nvkm_wr32(device, 0x9a0444, 0x0466443fu);
++	nvkm_wr32(device, 0x9a0468, 0x39c40040u);
++	nvkm_wr32(device, 0x9a082c, 0x00050000u);
++	nvkm_wr32(device, 0x9a0830, 0x0067a090u);
++	nvkm_wr32(device, 0x9a0248, 0x52104426u);
++	nvkm_wr32(device, 0x9a0290, 0x1962ae4au);
++	nvkm_wr32(device, 0x9a0294, 0x25264294u);
++	nvkm_wr32(device, 0x9a0298, 0x881b0b00u);
++	nvkm_wr32(device, 0x9a029c, 0x220041f5u);
++	nvkm_wr32(device, 0x9a02a0, 0xd5840032u);
++	nvkm_wr32(device, 0x9a02a4, 0xa6b270d2u);
++	nvkm_wr32(device, 0x9a02a8, 0x0200860fu);
++	nvkm_wr32(device, 0x9a02cc, 0x12093900u);
++	nvkm_wr32(device, 0x9a0604, 0x00000001u);
++	nvkm_wr32(device, 0x9a0614, 0x40044e77u);
++	nvkm_wr32(device, 0x9a0610, 0x40044e77u);
++	nvkm_wr32(device, 0x100710, 0x802e5c58u);
++	nvkm_wr32(device, 0x100714, 0x00001617u);
++	nvkm_wr32(device, 0x100778, 0x82000444u);
++	nvkm_wr32(device, 0x137270, 0x87100003u);
++	nvkm_wr32(device, 0x137474, 0x20200080u);
++	nvkm_wr32(device, 0x137478, 0x00101020u);
++	nvkm_wr32(device, 0x9a0250, 0x00000123u);
++	nvkm_wr32(device, 0x9a024c, 0x46050c85u);
++	nvkm_wr32(device, 0x9a1f30, 0x002c1803u);
++	nvkm_wr32(device, 0x9a08e0, 0x00000000u);
++	nvkm_wr32(device, 0x9a0390, 0x00000000u);
++	nvkm_wr32(device, 0x9a0394, 0x00000000u);
++	nvkm_wr32(device, 0x9a0b00, 0x22222206u);
++	nvkm_wr32(device, 0x9a0090, 0x4000007eu);
++	gp107_flush(device);
++	udelay(2);
++
++	/* Exit self-refresh & Pass 1 WCK2CK training */
++	nvkm_wr32(device, 0x9a0314, 0x00000001u);
++	nvkm_wr32(device, 0x9a0310, 0x00000001u);
++	nvkm_wr32(device, 0x9a0210, 0x80000000u);
++	nvkm_wr32(device, 0x9a0390, 0x00000000u);
++	gp107_wr_Q(device, 0xa4010000u);
++	gp107_flush(device);
++	rc3 = gp107_poll_eq_us(device, 0x900974, 0x0000000fu, 0u, 5000);
++	rc4 = gp107_poll_eq_us(device, 0x904974, 0x0000000fu, 0u, 5000);
++	udelay(1);
++
++	/* Apply P0 GDDR5 Mode Registers + ZQCAL */
++	nvkm_wr32(device, 0x9a0338, 0x00300103u);
++	nvkm_wr32(device, 0x9a033c, 0x004007afu);
++	nvkm_wr32(device, 0x9a0300, 0x0000077du);
++	nvkm_wr32(device, 0x9a0354, 0x00800002u);
++	gp107_flush(device);
++	udelay(1);
++	nvkm_wr32(device, 0x9a0344, 0x00600118u);
++	nvkm_wr32(device, 0x9a0348, 0x00700000u);
++	nvkm_wr32(device, 0x9a0200, 0x9a8f1000u);
++	nvkm_wr32(device, 0x9a0318, 0x00000001u);
++	nvkm_wr32(device, 0x9a0200, 0x1a8f1000u);
++	gp107_flush(device);
++	udelay(1);
++
++	/* Pass 2 RD/WR/VREF per-lane eye training */
++	nvkm_wr32(device, 0x9a0978, 0x887e1e0fu);
++	gp107_wr_Q(device, 0xa40e0000u);
++	gp107_flush(device);
++	rc5 = gp107_poll_eq_us(device, 0x900974, 0x00000005u, 0u, 5000);
++	rc6 = gp107_poll_eq_us(device, 0x904974, 0x00000005u, 0u, 5000);
++	udelay(200);
++
++	nvkm_wr32(device, 0x9a0200, 0x3a8f1000u);
++	gp107_wr_Q(device, 0x250c0000u);
++	nvkm_wr32(device, 0x9a0800, 0x00000004u);
++	nvkm_wr32(device, 0x9a0200, 0x028f1000u);
++	gp107_flush(device);
++
++	local_irq_restore(flags);
++
++	clk->cur_mclk_mhz = GP107_MCLK_P0_MHZ;
++	nvkm_info(subdev,
++		  "MCLK unlocked to 3504 MHz P0 (7008 MT/s, PLL=%d,%d WCK=%d,%d RDWR=%d,%d)\n",
++		  rc1, rc2, rc3, rc4, rc5, rc6);
++	return (rc1 || rc2 || rc3 || rc4 || rc5 || rc6) ? -EIO : 0;
++}
++
++static int
++gp107_mclk_apply(struct gp107_clk *clk, u32 target_mhz)
++{
++	if (!clk->allow_mclk)
++		return 0;
++
++	if (target_mhz == GP107_MCLK_P8_MHZ)
++		return gp107_mclk_restore_405(clk);
++	if (target_mhz == GP107_MCLK_P5_MHZ)
++		return gp107_mclk_set_810(clk);
++	if (target_mhz == GP107_MCLK_P0_MHZ)
++		return gp107_mclk_set_3504(clk);
++	return -EINVAL;
++}
++
+ static void
+ gp107_clk_therm_watchdog(struct work_struct *work)
+ {
+@@ -139,7 +767,7 @@ gp107_clk_therm_watchdog(struct work_struct *work)
+ 	struct nvkm_device *device = subdev->device;
+ 	int temp;
+ 
+-	if (!clk->boosted)
++	if (!clk->boosted && clk->cur_mclk_mhz == GP107_MCLK_P8_MHZ)
+ 		return;
+ 
+ 	if (device->therm) {
+@@ -207,13 +835,16 @@ gp107_clk_prog(struct nvkm_clk *base)
+ 	struct gp107_clk *clk = gp107_clk(base);
+ 	struct nvkm_subdev *subdev = &base->subdev;
+ 	struct nvkm_device *device = subdev->device;
+-	int temp;
++	u32 target_mclk_mhz = clk->target_mclk_khz / 1000u;
++	int ret, temp, uv;
+ 
+ 	gp107_clk_save_defaults(clk);
+ 
+ 	if (clk->target_pstate == GP107_PSTATE_P8) {
+ 		cancel_delayed_work(&clk->therm_work);
+ 		gp107_clk_restore_nafll(clk);
++		if (clk->cur_mclk_mhz != GP107_MCLK_P8_MHZ)
++			(void)gp107_mclk_restore_405(clk);
+ 		nvkm_info(subdev, "restored native P8 (SM=%d MHz, MCLK=%d MHz)\n",
+ 			  gp107_clk_measure_gpc2_khz(device) / 2000,
+ 			  gp107_clk_measure_mclk_khz(device) / 1000);
+@@ -223,23 +854,41 @@ gp107_clk_prog(struct nvkm_clk *base)
+ 	if (device->therm) {
+ 		temp = nvkm_therm_temp_get(device->therm);
+ 		if (temp >= GP107_BOOST_ENTRY_MAX_TEMP_C) {
+-			nvkm_warn(subdev, "refusing NAFLL boost at %dC (limit %dC)\n",
++			nvkm_warn(subdev, "refusing boost at %dC (limit %dC)\n",
+ 				  temp, GP107_BOOST_ENTRY_MAX_TEMP_C);
+ 			return -EOVERFLOW;
+ 		}
+ 	}
+ 
++	/* Drop MCLK first when stepping down (voltage lowers after prog() returns) */
++	if (clk->allow_mclk && target_mclk_mhz < clk->cur_mclk_mhz) {
++		ret = gp107_mclk_apply(clk, target_mclk_mhz);
++		if (ret)
++			return ret;
++	}
++
+ 	nvkm_wr32(device, GP107_PTRIM_XBAR_NAFLL_SW_FREQ_REQ, GP107_NAFLL_USE_MIN);
+ 	nvkm_wr32(device, GP107_PTRIM_SYS_NAFLL_SW_FREQ_REQ,  GP107_NAFLL_USE_MIN);
+ 	nvkm_wr32(device, GP107_PTRIM_GPC_NAFLL_SW_FREQ_REQ,  GP107_NAFLL_USE_MIN);
+ 	(void)nvkm_rd32(device, GP107_PTRIM_GPC_NAFLL_SW_FREQ_REQ);
+ 	usleep_range(15000, 20000);
+ 	clk->boosted = true;
++
++	/* Raise MCLK after nvkm_volt has raised NVVDD and fabric is up */
++	if (clk->allow_mclk && target_mclk_mhz > clk->cur_mclk_mhz) {
++		ret = gp107_mclk_apply(clk, target_mclk_mhz);
++		if (ret)
++			return ret;
++	}
++
+ 	schedule_delayed_work(&clk->therm_work, msecs_to_jiffies(GP107_THERM_POLL_MS));
+ 
+-	nvkm_info(subdev, "NAFLL HW VF LUT active (SM=%d MHz, MCLK=%d MHz)\n",
++	uv = device->volt ? nvkm_volt_get(device->volt) : -ENODEV;
++	nvkm_info(subdev, "pstate %02x active (SM=%d MHz, MCLK=%d MHz, NVVDD=%d mV)\n",
++		  clk->target_pstate,
+ 		  gp107_clk_measure_gpc2_khz(device) / 2000,
+-		  gp107_clk_measure_mclk_khz(device) / 1000);
++		  gp107_clk_measure_mclk_khz(device) / 1000,
++		  uv > 0 ? uv / 1000 : 0);
+ 	return 0;
+ }
+ 
+@@ -253,8 +902,11 @@ gp107_clk_fini(struct nvkm_clk *base)
+ {
+ 	struct gp107_clk *clk = gp107_clk(base);
+ 
++	/* Strict teardown order: watchdog -> NAFLL -> MCLK (volt fini runs after clk) */
+ 	cancel_delayed_work_sync(&clk->therm_work);
+ 	gp107_clk_restore_nafll(clk);
++	if (clk->cur_mclk_mhz != GP107_MCLK_P8_MHZ)
++		(void)gp107_mclk_restore_405(clk);
+ }
+ 
+ static int
+@@ -330,32 +982,68 @@ gp107_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ {
+ 	struct gp107_clk *clk;
+ 	const char *mode;
++	bool sor_volt = gp100_volt_sor_ready(device->volt);
++	u32 p0_mclk_mhz;
+ 	int ret, arglen;
+ 
+ 	clk = kzalloc_obj(*clk);
+ 	if (!clk)
+ 		return -ENOMEM;
+ 	INIT_DELAYED_WORK(&clk->therm_work, gp107_clk_therm_watchdog);
++	clk->cur_mclk_mhz = GP107_MCLK_P8_MHZ;
+ 	*pclk = &clk->base;
+ 
+ 	ret = nvkm_clk_ctor(&gp107_clk, device, type, inst, true, &clk->base);
+ 	if (ret)
+ 		return ret;
+ 
++	if (nvkm_boolopt(device->cfgopt, "NvMclk", false)) {
++		if (gp107_clk_check_mclk_board(clk) == 0)
++			clk->allow_mclk = true;
++	}
++
+ 	/*
+ 	 * Pascal uses VBIOS perf table v5.0 which nvkm_pstate_new() does not
+ 	 * parse; populate verified zero-PMU operating points when empty.
+ 	 */
+ 	if (clk->base.state_nr == 0) {
+ 		ret = gp107_clk_add_pstate(&clk->base, GP107_PSTATE_P8, 0,
+-					   653, 405, NVKM_PCIE_SPEED_2_5);
++					   653, GP107_MCLK_P8_MHZ,
++					   NVKM_PCIE_SPEED_2_5);
+ 		if (ret)
+ 			return ret;
+ 
+ 		ret = gp107_clk_add_pstate(&clk->base, GP107_PSTATE_SAFE_NAFLL, 0,
+-					   1238, 405, NVKM_PCIE_SPEED_8_0);
++					   1238, GP107_MCLK_P8_MHZ,
++					   NVKM_PCIE_SPEED_8_0);
+ 		if (ret)
+ 			return ret;
++
++		if (clk->allow_mclk) {
++			ret = gp107_clk_add_pstate(&clk->base, GP107_PSTATE_MCLK_810, 0,
++						   1238, GP107_MCLK_P5_MHZ,
++						   NVKM_PCIE_SPEED_8_0);
++			if (ret)
++				return ret;
++		}
++
++		if (sor_volt) {
++			p0_mclk_mhz = clk->allow_mclk ? GP107_MCLK_P0_MHZ :
++							GP107_MCLK_P8_MHZ;
++			ret = gp107_clk_add_pstate(&clk->base, GP107_PSTATE_P0, 1,
++						   1784, p0_mclk_mhz,
++						   NVKM_PCIE_SPEED_8_0);
++			if (ret)
++				return ret;
++
++			if (clk->base.boost_mode >= NVKM_CLK_BOOST_FULL) {
++				ret = gp107_clk_add_pstate(&clk->base, GP107_PSTATE_OC, 2,
++							   1810, p0_mclk_mhz,
++							   NVKM_PCIE_SPEED_8_0);
++				if (ret)
++					return ret;
++			}
++		}
+ 	}
+ 
+ 	mode = nvkm_stropt(device->cfgopt, "NvClkMode", &arglen);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107_mclk_patram.h b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107_mclk_patram.h
+new file mode 100644
+index 0000000..d402beb
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp107_mclk_patram.h
+@@ -0,0 +1,1523 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * GP106/GP107 GDDR5 Hardware Link Training Pattern SRAM (PATRAM) Table
++ * Derived from NVIDIA open-source nvgpu (drivers/gpu/nvgpu/gp106/mclk_gp106.c).
++ * Loaded into FBPA broadcast ports 0x9a0968/920/918/900 & 0x9a096c/924/91c/904
++ * before executing 3504 MHz P0 GDDR5 WCK2CK + RD/WR/VREF training.
++ */
++#ifndef GP107_MCLK_PATRAM_H
++#define GP107_MCLK_PATRAM_H
++
++struct gp107_mclk_pat_pair {
++	u32 reg;
++	u32 val;
++};
++
++static const struct gp107_mclk_pat_pair gp107_mclk_patram[] = {
++	{ 0x009a0968, 0x00000000 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a096c, 0x00000000 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0968, 0x00000100 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a096c, 0x00000100 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0968, 0x00000200 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a096c, 0x00000200 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0968, 0x00000300 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000300 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000400 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a096c, 0x00000400 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0968, 0x00000500 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a096c, 0x00000500 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0968, 0x00000600 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a096c, 0x00000600 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0968, 0x00000700 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a096c, 0x00000700 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0968, 0x00000800 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a096c, 0x00000800 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0968, 0x00000900 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a096c, 0x00000900 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0968, 0x00000a00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a096c, 0x00000a00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0968, 0x00000b00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a096c, 0x00000b00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0968, 0x00000c00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a096c, 0x00000c00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0968, 0x00000d00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a096c, 0x00000d00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0968, 0x00000e00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a096c, 0x00000e00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0968, 0x00000f00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000f00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00001000 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a096c, 0x00001000 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0968, 0x00001100 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a096c, 0x00001100 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0968, 0x00001200 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a096c, 0x00001200 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0968, 0x00001300 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a096c, 0x00001300 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0968, 0x00001400 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a096c, 0x00001400 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0968, 0x00001500 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a096c, 0x00001500 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0968, 0x00001600 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a096c, 0x00001600 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0968, 0x00001700 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a096c, 0x00001700 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0968, 0x00001800 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a096c, 0x00001800 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0968, 0x00001900 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a096c, 0x00001900 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0968, 0x00001a00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a096c, 0x00001a00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0968, 0x00001b00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00001b00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00001c00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a096c, 0x00001c00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0968, 0x00001d00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a096c, 0x00001d00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0968, 0x00001e00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a096c, 0x00001e00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0968, 0x00001f00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a096c, 0x00001f00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0968, 0x00002000 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a096c, 0x00002000 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0968, 0x00002100 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a096c, 0x00002100 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0968, 0x00002200 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a096c, 0x00002200 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0968, 0x00002300 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a096c, 0x00002300 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0968, 0x00002400 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0x00000000 },
++	{ 0x009a096c, 0x00002400 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0x00000000 },
++	{ 0x009a0968, 0x00002500 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0xffffffff },
++	{ 0x009a096c, 0x00002500 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0xffffffff },
++	{ 0x009a0968, 0x00002600 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x55555555 },
++	{ 0x009a096c, 0x00002600 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x55555555 },
++	{ 0x009a0968, 0x00002700 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00002700 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00002800 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x33333333 },
++	{ 0x009a096c, 0x00002800 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x33333333 },
++	{ 0x009a0968, 0x00002900 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xcccccccc },
++	{ 0x009a096c, 0x00002900 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xcccccccc },
++	{ 0x009a0968, 0x00002a00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xf0f0f0f0 },
++	{ 0x009a096c, 0x00002a00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xf0f0f0f0 },
++	{ 0x009a0968, 0x00002b00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0f0f0f0f },
++	{ 0x009a096c, 0x00002b00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0f0f0f0f },
++	{ 0x009a0968, 0x00002c00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x00ff00ff },
++	{ 0x009a096c, 0x00002c00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x00ff00ff },
++	{ 0x009a0968, 0x00002d00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xff00ff00 },
++	{ 0x009a096c, 0x00002d00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xff00ff00 },
++	{ 0x009a0968, 0x00002e00 },
++	{ 0x009a0920, 0x000000ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a0920, 0x000001ff },
++	{ 0x009a0918, 0x0000ffff },
++	{ 0x009a096c, 0x00002e00 },
++	{ 0x009a0924, 0x000000ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0924, 0x000001ff },
++	{ 0x009a091c, 0x0000ffff },
++	{ 0x009a0968, 0x00002f00 },
++	{ 0x009a0920, 0x00000000 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a0920, 0x00000100 },
++	{ 0x009a0918, 0xffff0000 },
++	{ 0x009a096c, 0x00002f00 },
++	{ 0x009a0924, 0x00000000 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0924, 0x00000100 },
++	{ 0x009a091c, 0xffff0000 },
++	{ 0x009a0968, 0x00000000 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000001 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000002 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000003 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000004 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000005 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000006 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000007 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000008 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000009 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000000a },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000000b },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000000c },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000000d },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000000e },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000000f },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000010 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000011 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000012 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000013 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000014 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000015 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000016 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000017 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000018 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000019 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000001a },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000001b },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000001c },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000001d },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000001e },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000001f },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000020 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000021 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000022 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000023 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000024 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000025 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000026 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000027 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000028 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000029 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x0000002a },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x0000002b },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x0000002c },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x0000002d },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x0000002e },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x0000002f },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000030 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000031 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000032 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000033 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000034 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000035 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000036 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000037 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000038 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000039 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x0000003a },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x0000003b },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x0000003c },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x0000003d },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x0000003e },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x0000003f },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000040 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000041 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000042 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000043 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000044 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000045 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000046 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000047 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000048 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000049 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000004a },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000004b },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000004c },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000004d },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000004e },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000004f },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000050 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000051 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000052 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000053 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000054 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000055 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000056 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000057 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000058 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000059 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000005a },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000005b },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000005c },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000005d },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000005e },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000005f },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000060 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000061 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000062 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000063 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000064 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000065 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000066 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000067 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x00000068 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x00000069 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000006a },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000006b },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000006c },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000006d },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x0000006e },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x0000006f },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000070 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000071 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000072 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000073 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000074 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000075 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000076 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000077 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x00000078 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x00000079 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000007a },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000007b },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000007c },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000007d },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x0000007e },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x0000007f },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000080 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000081 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000082 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000083 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000084 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000085 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000086 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000087 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x00000088 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x00000089 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x0000008a },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x0000008b },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x0000008c },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x0000008d },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x0000008e },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x0000008f },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000090 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000091 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000092 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000093 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000094 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000095 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000096 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000097 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x00000098 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x00000099 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x0000009a },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x0000009b },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x0000009c },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x0000009d },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x0000009e },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x0000009f },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000a0 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000a1 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000a2 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000a3 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000a4 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000a5 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000a6 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000a7 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000a8 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000a9 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000aa },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000ab },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000ac },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000ad },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000ae },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000af },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000b0 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000b1 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000b2 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000b3 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000b4 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000b5 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000b6 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000b7 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000b8 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000b9 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000ba },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000bb },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000bc },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000bd },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000be },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000bf },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000c0 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000c1 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000c2 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000c3 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000c4 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000c5 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000c6 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000c7 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000c8 },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000c9 },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000ca },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000cb },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000cc },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000cd },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a0968, 0x000000ce },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000cf },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000d0 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000d1 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000d2 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000d3 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000d4 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000d5 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000d6 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000d7 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000d8 },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000d9 },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000da },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000db },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000dc },
++	{ 0x009a0900, 0x55555555 },
++	{ 0x009a0968, 0x000000dd },
++	{ 0x009a0900, 0xaaaaaaaa },
++	{ 0x009a0968, 0x000000de },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000df },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000e0 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000e1 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000e2 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000e3 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000e4 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000e5 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000e6 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000e7 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000e8 },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000e9 },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000ea },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000eb },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000ec },
++	{ 0x009a0900, 0x0000ffff },
++	{ 0x009a0968, 0x000000ed },
++	{ 0x009a0900, 0xffff0000 },
++	{ 0x009a0968, 0x000000ee },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000ef },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000f0 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000f1 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000f2 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000f3 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000f4 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000f5 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000f6 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000f7 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000f8 },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000f9 },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000fa },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000fb },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000fc },
++	{ 0x009a0900, 0x00ff00ff },
++	{ 0x009a0968, 0x000000fd },
++	{ 0x009a0900, 0xff00ff00 },
++	{ 0x009a0968, 0x000000fe },
++	{ 0x009a0900, 0x00000000 },
++	{ 0x009a0968, 0x000000ff },
++	{ 0x009a0900, 0xffffffff },
++	{ 0x009a096c, 0x00000000 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000001 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000002 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000003 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000004 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000005 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000006 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000007 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000008 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000009 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000000a },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000000b },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000000c },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000000d },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000000e },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000000f },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000010 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000011 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000012 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000013 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000014 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000015 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000016 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000017 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000018 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000019 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000001a },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000001b },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000001c },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000001d },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000001e },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000001f },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000020 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000021 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000022 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000023 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000024 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000025 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000026 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000027 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000028 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000029 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x0000002a },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x0000002b },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x0000002c },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x0000002d },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x0000002e },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x0000002f },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000030 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000031 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000032 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000033 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000034 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000035 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000036 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000037 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000038 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000039 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x0000003a },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x0000003b },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x0000003c },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x0000003d },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x0000003e },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x0000003f },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000040 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000041 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000042 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000043 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000044 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000045 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000046 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000047 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000048 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000049 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000004a },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000004b },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000004c },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000004d },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000004e },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000004f },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000050 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000051 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000052 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000053 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000054 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000055 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000056 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000057 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000058 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000059 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000005a },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000005b },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000005c },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000005d },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000005e },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000005f },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000060 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000061 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000062 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000063 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000064 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000065 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000066 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000067 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x00000068 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x00000069 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000006a },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000006b },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000006c },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000006d },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x0000006e },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x0000006f },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000070 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000071 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000072 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000073 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000074 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000075 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000076 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000077 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x00000078 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x00000079 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000007a },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000007b },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000007c },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000007d },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x0000007e },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x0000007f },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000080 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000081 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000082 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000083 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000084 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000085 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000086 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000087 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x00000088 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x00000089 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x0000008a },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x0000008b },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x0000008c },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x0000008d },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x0000008e },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x0000008f },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000090 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000091 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000092 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000093 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000094 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000095 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000096 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000097 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x00000098 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x00000099 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x0000009a },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x0000009b },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x0000009c },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x0000009d },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x0000009e },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x0000009f },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000a0 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000a1 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000a2 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000a3 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000a4 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000a5 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000a6 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000a7 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000a8 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000a9 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000aa },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000ab },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000ac },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000ad },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000ae },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000af },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000b0 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000b1 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000b2 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000b3 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000b4 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000b5 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000b6 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000b7 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000b8 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000b9 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000ba },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000bb },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000bc },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000bd },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000be },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000bf },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000c0 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000c1 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000c2 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000c3 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000c4 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000c5 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000c6 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000c7 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000c8 },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000c9 },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000ca },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000cb },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000cc },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000cd },
++	{ 0x009a0904, 0xffffffff },
++	{ 0x009a096c, 0x000000ce },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000cf },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000d0 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000d1 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000d2 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000d3 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000d4 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000d5 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000d6 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000d7 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000d8 },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000d9 },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000da },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000db },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000dc },
++	{ 0x009a0904, 0x55555555 },
++	{ 0x009a096c, 0x000000dd },
++	{ 0x009a0904, 0xaaaaaaaa },
++	{ 0x009a096c, 0x000000de },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000df },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000e0 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000e1 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000e2 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000e3 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000e4 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000e5 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000e6 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000e7 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000e8 },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000e9 },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000ea },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000eb },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000ec },
++	{ 0x009a0904, 0x0000ffff },
++	{ 0x009a096c, 0x000000ed },
++	{ 0x009a0904, 0xffff0000 },
++	{ 0x009a096c, 0x000000ee },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000ef },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000f0 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000f1 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000f2 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000f3 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000f4 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000f5 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000f6 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000f7 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000f8 },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000f9 },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000fa },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000fb },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000fc },
++	{ 0x009a0904, 0x00ff00ff },
++	{ 0x009a096c, 0x000000fd },
++	{ 0x009a0904, 0xff00ff00 },
++	{ 0x009a096c, 0x000000fe },
++	{ 0x009a0904, 0x00000000 },
++	{ 0x009a096c, 0x000000ff },
++	{ 0x009a0904, 0xffffffff },
++};
++
++#endif /* GP107_MCLK_PATRAM_H */
+-- 
+2.98.0
+
